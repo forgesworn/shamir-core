@@ -4,6 +4,8 @@
 
 GF(256) Shamir's Secret Sharing for TypeScript. Split a secret into threshold-of-n shares and reconstruct from any threshold-sized subset.
 
+**Needs:** Node.js 19+, Deno, Bun or a browser with Web Crypto. No network, no money, no account, no Nostr, no Lightning.
+
 **Zero runtime dependencies.** Pure TypeScript, Web Crypto only.
 
 ## Install

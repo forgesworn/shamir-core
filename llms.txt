@@ -2,6 +2,8 @@
 
 > GF(256) Shamir's Secret Sharing for TypeScript. Zero runtime dependencies.
 
+Needs: Node.js 19+, Deno, Bun or a browser with Web Crypto. No network, no money, no account, no Nostr, no Lightning.
+
 Full reference with more examples and implementation notes: llms-full.txt (shipped in this package, also at https://github.com/forgesworn/shamir-core/blob/main/llms-full.txt).
 
 ## ForgeSworn ecosystem
