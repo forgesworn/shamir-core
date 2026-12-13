@@ -1,3 +1,11 @@
+## 1.1.0 (2026-12-13)
+
+### Features
+
+- add strict threshold recovery and batch Shamir operations (#30)
+
+
+
 ## [1.0.3](https://github.com/forgesworn/shamir-core/compare/v1.0.2...v1.0.3) (2026-04-10)
 
 
