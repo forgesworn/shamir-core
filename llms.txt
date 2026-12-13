@@ -22,7 +22,7 @@ npm install @forgesworn/shamir-core
 
 ## Requirements
 
-- Node.js >= 19, or any runtime with a global crypto.getRandomValues (browsers, Deno, Bun). splitSecret uses the global crypto directly. On Node.js 18 it throws a ReferenceError unless Node is started with --experimental-global-webcrypto (workaround, not supported). reconstructSecret does not use crypto.
+- Node.js >= 19, or any runtime with a global crypto.getRandomValues (browsers, Deno, Bun). splitSecret uses the global crypto directly. On Node.js 18 it throws a ReferenceError unless Node is started with --experimental-global-webcrypto (workaround, not supported). Neither recovery function uses crypto.
 - ESM only. require('@forgesworn/shamir-core') fails with ERR_PACKAGE_PATH_NOT_EXPORTED because the exports map has only an import condition. From CommonJS use `await import('@forgesworn/shamir-core')` inside an async function.
 
 ## Imports
@@ -33,6 +33,7 @@ All exports are named exports of the package entry point. There is no default ex
 import {
   splitSecret,
   reconstructSecret,
+  reconstructSecretStrict,
   ShamirError,
   ShamirValidationError,
   ShamirCryptoError,
@@ -52,14 +53,17 @@ const shares = splitSecret(new Uint8Array([1, 2, 3]), 2, 3);
 // shares[0] = { id: 1, threshold: 2, data: Uint8Array }
 ```
 
+### reconstructSecretStrict(shares: readonly ShamirShare[], threshold: number): Uint8Array
 ### reconstructSecret(shares: ShamirShare[], threshold: number): Uint8Array
+
+Prefer reconstructSecretStrict with a trusted threshold in [2, 255]. Every used share must have a matching integer threshold. Missing or non-integer metadata throws ShamirValidationError in strict recovery. Neither function authenticates shares. Both compute Lagrange weights once per call.
 
 Reconstruct from at least threshold shares. Uses first threshold shares only; later entries are neither used nor validated.
 
 ```typescript
-import { splitSecret, reconstructSecret } from '@forgesworn/shamir-core';
+import { splitSecret, reconstructSecretStrict } from '@forgesworn/shamir-core';
 const shares = splitSecret(new Uint8Array([1, 2, 3]), 2, 3);
-const secret = reconstructSecret(shares.filter((s) => s.id !== 2), 2);
+const secret = reconstructSecretStrict(shares.filter((s) => s.id !== 2), 2);
 // secret = Uint8Array [1, 2, 3]
 ```
 
@@ -83,7 +87,7 @@ The maths uses only id and data. reconstructSecret checks threshold against its 
 
 splitSecret throws ShamirValidationError when: secret is not a Uint8Array or is empty; threshold or shares is not a safe integer; threshold is outside 2-255; shares is below threshold or above 255.
 
-reconstructSecret throws ShamirValidationError when, among the first threshold entries: the threshold argument is not an integer >= 2; shares is not an array or has fewer than threshold entries; an entry is not an object; an id is not an integer in 1-255 (id 0 is rejected); data is not a Uint8Array; two ids are equal; an integer threshold on a share differs from the argument; the first entry's data is empty; data lengths differ.
+Both recovery functions throw ShamirValidationError when, among the first threshold entries: the threshold argument is outside [2, 255] or is not an integer; shares is not an array or has fewer than threshold entries; an entry is not an object; an id is not an integer in 1-255 (id 0 is rejected); data is not a Uint8Array; two ids are equal; an integer threshold on a share differs from the argument; the first entry's data is empty; data lengths differ.
 
 If crypto.getRandomValues is missing, splitSecret throws the runtime's own error, not a Shamir error.
 
@@ -91,7 +95,7 @@ If crypto.getRandomValues is missing, splitSecret throws the runtime's own error
 
 - Zero runtime dependencies (only Web Crypto for randomness)
 - GF(256) with log/exp table lookup (same irreducible polynomial as AES: 0x11b)
-- Internal polynomial coefficients and random bytes zeroed after use; the caller's secret, the returned shares and the reconstructed secret are not zeroed by the library
+- Fresh coefficients per byte, drawn in batches of at most 65,536 bytes. The coefficient buffer is wiped after each batch and unfinished shares are wiped on failure. The caller's secret, the returned shares and the reconstructed secret are not zeroed by the library
 - Share IDs are 1-indexed (1-255), not 0-indexed
 - No secret length limit
 - Threshold metadata on shares is validated during reconstruction when present as an integer
