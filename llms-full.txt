@@ -11,7 +11,7 @@
 
 **Use it when:**
 - You need threshold key splitting (e.g. split an encryption key across 5 custodians, require 3)
-- You want a zero-dependency cryptographic primitive with no supply chain risk
+- You want a cryptographic primitive with no runtime dependencies
 - You need to split secrets of arbitrary byte length
 - You are building a BIP-39 mnemonic share scheme (see `@forgesworn/shamir-words`)
 - You are building epoch-based encrypted access control (see `dominion-protocol`)
@@ -28,7 +28,7 @@
 npm install @forgesworn/shamir-core
 ```
 
-Requires Node.js >= 19, or any browser/runtime with a global `crypto.getRandomValues` (Bun, Deno, all modern browsers). `splitSecret` uses the bare global `crypto`, which Node.js only exposes without a flag from version 19. On Node.js 18 it throws a plain `ReferenceError` (not a Shamir error) unless Node is started with `--experimental-global-webcrypto`, or `globalThis.crypto ??= webcrypto` (from `node:crypto`) runs first. Those are workarounds, not a supported configuration. `reconstructSecret` does not use `crypto`.
+Requires Node.js >= 19, or any browser/runtime with a global `crypto.getRandomValues` (Bun, Deno, all modern browsers). `splitSecret` uses the bare global `crypto`, which Node.js only exposes without a flag from version 19. On Node.js 18 it throws a plain `ReferenceError` (not a Shamir error) unless Node is started with `--experimental-global-webcrypto`, or `globalThis.crypto ??= webcrypto` (from `node:crypto`) runs first. Those are workarounds, not a supported configuration. Neither recovery function uses `crypto`.
 
 The package is ESM only: `package.json` has `"type": "module"` and its `exports` map has only an `import` condition. `require('@forgesworn/shamir-core')` fails with `ERR_PACKAGE_PATH_NOT_EXPORTED` on every Node.js version, including those that can otherwise `require()` ES modules. From CommonJS, call `await import('@forgesworn/shamir-core')` inside an async function.
 
@@ -38,6 +38,7 @@ All exports are named exports of the entry point (no default export):
 import {
   splitSecret,
   reconstructSecret,
+  reconstructSecretStrict,
   ShamirError,
   ShamirValidationError,
   ShamirCryptoError,
@@ -61,7 +62,7 @@ function splitSecret(
 
 Splits `secret` into `shares` shares using a random degree-(threshold-1) polynomial over GF(256), evaluated independently for each byte of the secret. The constant term of each polynomial is the secret byte; the remaining threshold-1 coefficients are drawn from `crypto.getRandomValues`.
 
-Returns an array of `ShamirShare` objects with `id` values 1 through `shares`. Polynomial coefficients are zeroed from memory after each byte is processed.
+Returns an array of `ShamirShare` objects with `id` values 1 through `shares`. Each byte receives independent coefficients. Random draws cover whole polynomials and use at most 65,536 bytes per call.
 
 Throws `ShamirValidationError` when:
 - `secret` is not a `Uint8Array` (a Node.js `Buffer` is accepted)
@@ -72,19 +73,27 @@ Throws `ShamirValidationError` when:
 
 If `crypto.getRandomValues` is unavailable it throws whatever the runtime raises, not a Shamir error. It does not modify `secret`, and it does not zero `secret` or the returned shares.
 
+### reconstructSecretStrict
+
+```typescript
+function reconstructSecretStrict(shares: readonly ShamirShare[], threshold: number): Uint8Array
+```
+
+Prefer this function for new code. Supply the original threshold from a trusted source. It applies all the checks and selection rules below and also throws `ShamirValidationError` if any used share lacks integer threshold metadata. Strings such as `"3"` are rejected. This check cannot authenticate shares or detect all mixed or corrupted inputs.
+
 ### reconstructSecret
 
 ```typescript
 function reconstructSecret(
   shares: ShamirShare[],  // At least threshold shares from the same split
-  threshold: number,      // The threshold used during splitting — integer >= 2
+  threshold: number,      // The threshold used during splitting — integer in [2, 255]
 ): Uint8Array
 ```
 
 Reconstructs the secret using Lagrange interpolation at x=0 over GF(256). Only the first `threshold` entries in `shares` are used; extras are silently ignored.
 
 Only the first `threshold` entries are validated or used; later entries are ignored even if malformed. It throws `ShamirValidationError` when:
-- the `threshold` argument is not a safe integer of at least 2
+- the `threshold` argument is not a safe integer in [2, 255]
 - `shares` is not an array, or has fewer than `threshold` entries (too few shares)
 - any of the first `threshold` entries is not an object
 - an entry's `id` is not an integer in [1, 255] (so id 0 is rejected)
@@ -96,7 +105,7 @@ Only the first `threshold` entries are validated or used; later entries are igno
 
 Each share's `id`, `threshold` and `data` are read once and only those snapshotted values are validated and used, which prevents TOCTOU attacks via Proxy objects with side-effecting getters.
 
-It does not zero anything: it reads the share `data` arrays in place and returns a new array that the caller owns.
+Both functions read the share `data` arrays in place and return a new array that the caller owns.
 
 ### ShamirShare
 
@@ -139,21 +148,21 @@ p(x) = x^8 + x^4 + x^3 + x + 1  →  0x11b
 
 **Polynomial evaluation:** Horner's method — evaluates a degree-(threshold-1) polynomial at a given x using (threshold-1) multiplications and (threshold-1) additions.
 
-**Lagrange interpolation:** Reconstructs f(0) from threshold (x, y) pairs. The basis polynomial for each share is computed as the product of `x_j / (x_i XOR x_j)` for all j != i, all in GF(256).
+**Lagrange interpolation:** Reconstructs f(0) from threshold (x, y) pairs. Both functions compute one weight per share and reuse it across all bytes. For threshold k and length L, recovery requires O(k² + Lk) field operations. The weight for each share is computed as the product of `x_j / (x_i XOR x_j)` for all j != i, all in GF(256).
 
 ---
 
 ## Security Notes
 
-**Memory zeroing:** Polynomial coefficients (the `coeffs` and `rand` arrays) are zeroed with `Uint8Array.fill(0)` in a `finally` block after each byte is processed. This is defence-in-depth and is partial. It does not guarantee the JavaScript engine retains no other copies, and numeric intermediates cannot be zeroed. The library does not zero the caller's `secret`, the `data` of the shares `splitSecret` returns, or the array `reconstructSecret` returns; call `.fill(0)` on those when finished.
+**Memory zeroing:** The random coefficient buffer is zeroed with `Uint8Array.fill(0)` in a `finally` block after each batch. On failure, unfinished share buffers are also cleared before the error propagates. This is defence-in-depth and is partial. It does not guarantee the JavaScript engine retains no other copies, and numeric intermediates cannot be zeroed. The library does not zero the caller's `secret`, the `data` of the shares `splitSecret` returns, or the array either recovery function returns; call `.fill(0)` on those when finished.
 
 **Not constant-time:** GF(256) multiplication uses log/exp table lookups indexed by secret-dependent bytes and returns early when an operand is zero. Timing and cache side channels are possible, and JavaScript runtimes give no constant-time guarantee in any case.
 
 **Share IDs are 1-indexed:** Valid share IDs are 1–255. Zero is not a valid evaluation point in this scheme because f(0) is the secret itself.
 
-**No authentication:** Shares have no MAC or signature. A tampered share, shares from different splits, or a too-low `threshold` argument on shares without `threshold` metadata will silently produce a wrong secret, not an error. If you need share integrity, add a HMAC or encrypt shares with an AEAD cipher, and verify the reconstructed secret.
+**No authentication:** Shares have no MAC or signature. A tampered share, shares from different splits, or a too-low `threshold` argument to legacy `reconstructSecret` on shares without `threshold` metadata can silently produce a wrong secret. If you need share integrity, add a HMAC or encrypt shares with an AEAD cipher, and verify the reconstructed secret.
 
-**Threshold metadata:** The `threshold` field on `ShamirShare` is stored for bookkeeping by callers (e.g. `@forgesworn/shamir-words` encodes it in the BIP-39 share). It is not mathematically required: the interpolation only needs the `id` and `data`. `reconstructSecret` does compare it with its `threshold` argument, but only when the share's value is an integer. A missing or non-integer value skips the check.
+**Threshold metadata:** The `threshold` field on `ShamirShare` is stored for bookkeeping by callers (e.g. `@forgesworn/shamir-words` encodes it in the BIP-39 share). It is not mathematically required: the interpolation only needs the `id` and `data`. `reconstructSecret` does compare it with its `threshold` argument, but only when the share's value is an integer. Only legacy recovery skips the check for a missing or non-integer value.
 
 **TOCTOU hardening:** `reconstructSecret` reads `id`, `threshold`, and `data` once from each share object and validates and uses only those snapshotted values. This prevents a malicious Proxy from returning different values on subsequent reads.
 
@@ -170,7 +179,7 @@ p(x) = x^8 + x^4 + x^3 + x + 1  →  0x11b
 ### Basic split and reconstruct
 
 ```typescript
-import { splitSecret, reconstructSecret } from '@forgesworn/shamir-core';
+import { splitSecret, reconstructSecretStrict } from '@forgesworn/shamir-core';
 
 // Split a 32-byte key: 5 shares, any 3 can reconstruct
 const secret = crypto.getRandomValues(new Uint8Array(32));
@@ -181,20 +190,20 @@ const shares = splitSecret(secret, 3, 5);
 
 // Reconstruct from shares 2, 4 and 5 (any 3 shares, in any order)
 const subset = shares.filter((share) => [2, 4, 5].includes(share.id));
-const recovered = reconstructSecret(subset, 3);
+const recovered = reconstructSecretStrict(subset, 3);
 // recovered holds the same bytes as secret
 ```
 
 ### 2-of-2 split (both shares required)
 
 ```typescript
-import { splitSecret, reconstructSecret } from '@forgesworn/shamir-core';
+import { splitSecret, reconstructSecretStrict } from '@forgesworn/shamir-core';
 
 const secret = new TextEncoder().encode('hunter2');
 const shares = splitSecret(secret, 2, 2);
 
 // Later:
-const recovered = reconstructSecret(shares, 2);
+const recovered = reconstructSecretStrict(shares, 2);
 console.log(new TextDecoder().decode(recovered)); // 'hunter2'
 ```
 
@@ -203,7 +212,7 @@ console.log(new TextDecoder().decode(recovered)); // 'hunter2'
 ```typescript
 import {
   splitSecret,
-  reconstructSecret,
+  reconstructSecretStrict,
   ShamirError,
   ShamirValidationError,
 } from '@forgesworn/shamir-core';
@@ -212,7 +221,7 @@ const mySecret = new Uint8Array([1, 2, 3]);
 
 try {
   const shares = splitSecret(mySecret, 3, 5);
-  const recovered = reconstructSecret(shares.slice(0, 2), 3); // only 2, needs 3
+  const recovered = reconstructSecretStrict(shares.slice(0, 2), 3); // only 2, needs 3
 } catch (err) {
   if (err instanceof ShamirValidationError) {
     console.error('Bad inputs:', err.message);
@@ -243,8 +252,8 @@ console.log(shares.map(s => s.id)); // [1, 2, 3, 4, 5]
 ## Gotchas
 
 - **Share IDs start at 1, not 0.** The id field on each share is its GF(256) evaluation point. Zero is not used (f(0) is the secret itself). Always use `share.id`, not the array index.
-- **`reconstructSecret` uses only the first `threshold` shares.** If you pass 5 shares with threshold 3, only the first 3 are used. Order matters for which shares are consumed, but not for correctness — any threshold-sized subset of the original shares produces the same secret.
-- **Threshold mismatch is validated when the share carries a threshold.** If the integer `threshold` field on any of the first `threshold` shares does not match the `threshold` argument, a `ShamirValidationError` is thrown. A share with a missing or non-integer `threshold` skips the check, so a wrong `threshold` argument then silently returns wrong bytes.
+- **Both recovery functions use only the first `threshold` shares.** If you pass 5 shares with threshold 3, only the first 3 are used. Order matters for which shares are consumed, but not for correctness — any threshold-sized subset of the original shares produces the same secret.
+- **Strict recovery requires matching integer thresholds.** In the legacy `reconstructSecret` function, if the integer `threshold` field on any of the first `threshold` shares does not match the `threshold` argument, a `ShamirValidationError` is thrown. A share with a missing or non-integer `threshold` skips the check, so a wrong `threshold` argument then silently returns wrong bytes.
 - **Only the first `threshold` shares are validated.** Later entries are ignored even if malformed.
 - **Duplicate share IDs are rejected.** Passing two shares with the same `id` throws `ShamirValidationError`.
 - **Inconsistent or empty data is rejected.** All shares used by `reconstructSecret` must have the same non-zero `data.length`.

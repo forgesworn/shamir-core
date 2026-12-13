@@ -96,16 +96,16 @@ function gf256Inv(a: number): number {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-/**
- * Evaluate a polynomial at x in GF(256) using Horner's method.
- * coeffs[0] is the constant term (the secret byte).
- */
-function evalPoly(coeffs: Uint8Array, x: number): number {
-  let result = 0;
-  for (let i = coeffs.length - 1; i >= 0; i--) {
+// Web Crypto limits each getRandomValues call to 65,536 bytes.
+const MAX_RANDOM_BYTES = 65536;
+
+/** Horner's method with the non-constant coefficients in [start, end). */
+function evalPoly(secretByte: number, coeffs: Uint8Array, start: number, end: number, x: number): number {
+  let result = coeffs[end - 1]!;
+  for (let i = end - 2; i >= start; i--) {
     result = gf256Add(gf256Mul(result, x), coeffs[i]!);
   }
-  return result;
+  return gf256Add(gf256Mul(result, x), secretByte);
 }
 
 /** Zero a byte array (defence-in-depth for secret material) */
@@ -156,30 +156,39 @@ export function splitSecret(
     result.push({ id: i + 1, threshold, data: new Uint8Array(secretLen) });
   }
 
-  for (let byteIdx = 0; byteIdx < secretLen; byteIdx++) {
-    const coeffs = new Uint8Array(threshold);
-    const rand = new Uint8Array(threshold - 1);
-    try {
-      coeffs[0] = secret[byteIdx]!;
-      crypto.getRandomValues(rand);
-      for (let j = 1; j < threshold; j++) {
-        coeffs[j] = rand[j - 1]!;
+  // Keep each polynomial's random coefficients together, including in the last batch.
+  const degree = threshold - 1;
+  const batchSize = Math.min(secretLen, Math.floor(MAX_RANDOM_BYTES / degree));
+  const coeffs = new Uint8Array(batchSize * degree);
+  try {
+    for (let base = 0; base < secretLen; base += batchSize) {
+      const count = Math.min(batchSize, secretLen - base);
+      try {
+        crypto.getRandomValues(count === batchSize ? coeffs : coeffs.subarray(0, count * degree));
+        for (let k = 0; k < count; k++) {
+          const byteIdx = base + k;
+          const secretByte = secret[byteIdx]!;
+          const start = k * degree;
+          for (let i = 0; i < shares; i++) {
+            result[i]!.data[byteIdx] = evalPoly(secretByte, coeffs, start, start + degree, i + 1);
+          }
+        }
+      } finally {
+        zeroBytes(coeffs);
       }
-
-      for (let i = 0; i < shares; i++) {
-        result[i]!.data[byteIdx] = evalPoly(coeffs, i + 1);
-      }
-    } finally {
-      zeroBytes(coeffs);
-      zeroBytes(rand);
     }
+  } catch (error) {
+    // These shares never reach the caller, so we still own their buffers.
+    for (const share of result) zeroBytes(share.data);
+    throw error;
   }
 
   return result;
 }
 
 /**
- * Reconstruct a secret from shares using Lagrange interpolation over GF(256).
+ * Reconstruct with legacy support for missing or non-integer threshold metadata.
+ * Prefer reconstructSecretStrict when all shares carry the original threshold.
  *
  * @param shares    Array of shares (at least `threshold` shares)
  * @param threshold The threshold used during splitting
@@ -189,8 +198,30 @@ export function reconstructSecret(
   shares: ShamirShare[],
   threshold: number,
 ): Uint8Array {
+  return reconstruct(shares, threshold, false);
+}
+
+/**
+ * Require the first threshold shares to carry the supplied integer threshold.
+ * Extra shares are ignored. This checks metadata only and cannot authenticate shares.
+ */
+export function reconstructSecretStrict(
+  shares: readonly ShamirShare[],
+  threshold: number,
+): Uint8Array {
+  return reconstruct(shares, threshold, true);
+}
+
+function reconstruct(
+  shares: readonly ShamirShare[],
+  threshold: number,
+  requireThreshold: boolean,
+): Uint8Array {
   if (!Number.isSafeInteger(threshold) || threshold < 2) {
     throw new ShamirValidationError('Threshold must be an integer >= 2');
+  }
+  if (threshold > 255) {
+    throw new ShamirValidationError('Threshold must be <= 255');
   }
   if (!Array.isArray(shares) || shares.length < threshold) {
     throw new ShamirValidationError(
@@ -200,7 +231,7 @@ export function reconstructSecret(
 
   // Snapshot share properties to prevent TOCTOU via Proxy/getter objects
   const raw = shares.slice(0, threshold);
-  const used: Array<{ id: number; threshold: number; data: Uint8Array }> = [];
+  const used: Array<{ id: number; data: Uint8Array }> = [];
 
   const ids = new Set<number>();
   for (const share of raw) {
@@ -221,13 +252,16 @@ export function reconstructSecret(
     if (ids.has(id)) {
       throw new ShamirValidationError('Duplicate share IDs detected — each share must have a unique ID');
     }
+    if (requireThreshold && !Number.isInteger(shareThreshold)) {
+      throw new ShamirValidationError('Each share must carry an integer threshold');
+    }
     if (Number.isInteger(shareThreshold) && shareThreshold !== threshold) {
       throw new ShamirValidationError(
         `Share threshold (${shareThreshold}) does not match supplied threshold (${threshold})`,
       );
     }
     ids.add(id);
-    used.push({ id, threshold: shareThreshold, data });
+    used.push({ id, data });
   }
 
   const secretLen = used[0]!.data.length;
@@ -240,27 +274,26 @@ export function reconstructSecret(
     }
   }
 
-  const result = new Uint8Array(secretLen);
+  // Lagrange weights at zero depend only on the public IDs, never on the byte position.
+  const weights = new Uint8Array(threshold);
+  for (let i = 0; i < threshold; i++) {
+    const xi = used[i]!.id;
+    let basis = 1;
+    for (let j = 0; j < threshold; j++) {
+      if (i === j) continue;
+      const xj = used[j]!.id;
+      basis = gf256Mul(basis, gf256Mul(xj, gf256Inv(gf256Add(xi, xj))));
+    }
+    weights[i] = basis;
+  }
 
-  // Lagrange interpolation at x = 0 for each byte position
+  const result = new Uint8Array(secretLen);
   for (let byteIdx = 0; byteIdx < secretLen; byteIdx++) {
     let value = 0;
-
     for (let i = 0; i < threshold; i++) {
-      const xi = used[i]!.id;
       const yi = used[i]!.data[byteIdx]!;
-
-      // Lagrange basis l_i(0) = product of x_j / (x_i ^ x_j) for j != i
-      let basis = 1;
-      for (let j = 0; j < threshold; j++) {
-        if (i === j) continue;
-        const xj = used[j]!.id;
-        basis = gf256Mul(basis, gf256Mul(xj, gf256Inv(gf256Add(xi, xj))));
-      }
-
-      value = gf256Add(value, gf256Mul(yi, basis));
+      value = gf256Add(value, gf256Mul(yi, weights[i]!));
     }
-
     result[byteIdx] = value;
   }
 

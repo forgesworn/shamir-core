@@ -25,7 +25,7 @@ dist/: compiled output
 - British English in docs and comments (licence, serialise, colour)
 - Strict TypeScript, `noUncheckedIndexedAccess` enabled
 - Error hierarchy: `ShamirError` -> `ShamirValidationError` / `ShamirCryptoError`
-- Zero internal secret scratch buffers: polynomial coefficients and random bytes are zeroed after use (`zeroBytes`). The caller's secret, the returned shares and the reconstructed secret are not zeroed by the library; the caller owns them
+- Zero internal secret scratch buffers: the random coefficient buffer is zeroed after each batch of at most 65,536 bytes (`zeroBytes`), and unfinished shares are wiped on failure. The caller's secret, the returned shares and the reconstructed secret are not zeroed by the library; the caller owns them
 - Zero runtime dependencies: only Web Crypto (`crypto.getRandomValues`), used as the bare global `crypto`, so the Node floor is 19 (`engines`)
 - ESM only: `"type": "module"` and an `exports` map with only an `import` condition, so `require()` fails
 
@@ -34,12 +34,13 @@ dist/: compiled output
 - GF(256) uses log/exp table lookup with generator 0x03, irreducible polynomial 0x11b (same as AES)
 - Share IDs are 1-indexed (1-255), not 0-indexed: 0 is not a valid GF(256) evaluation point
 - No secret length limit: consumers (e.g. shamir-words BIP-39 encoding) enforce their own
-- `reconstructSecret` uses only the first `threshold` shares from the array
+- Both recovery functions use only the first `threshold` shares from the array
 
 ## Common Pitfalls
 
 - Share IDs are 1-indexed (1-255), not 0-indexed
-- `reconstructSecret` uses only the first `threshold` shares; extra shares are ignored
+- Both recovery functions use only the first `threshold` shares; extra shares are ignored
+- Prefer `reconstructSecretStrict` with a trusted threshold. Both functions require an integer argument in [2, 255]. Strict recovery also requires matching integer metadata on every used share. Both compute the weights once per call.
 - The `threshold` field on `ShamirShare` is metadata for encoding; the interpolation uses only `id` and `data`. `reconstructSecret` still checks it: a share whose integer `threshold` differs from the argument throws `ShamirValidationError`. A missing or non-integer `threshold` skips the check, so a wrong `threshold` argument then silently returns wrong bytes
 - Only the first `threshold` shares are validated; later entries are ignored even if malformed
 - `ShamirCryptoError` is thrown only by the internal GF(256) inverse of zero, which validation makes unreachable from the public API; every deliberate throw today is `ShamirValidationError`
